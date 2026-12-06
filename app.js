@@ -72,27 +72,47 @@ function getHourlyIcon(code, precipProb, cape) {
 // instead of using the daily weather_code which picks the single "worst" event.
 function getDailyIcon(data, dayStr, dailyPoP = null) {
   const hourlyTimes = data.hourly.time;
+  const dayStart = dayStr + 'T00:00';
+  const dayEnd = dayStr + 'T23:00';
   const daytimeStart = dayStr + 'T06:00';
   const daytimeEnd = dayStr + 'T21:00';
 
-  // Collect daytime hourly codes and precip probabilities
+  // Collect daytime (6am-9pm) and full-day (12am-11pm) hourly data
   const daytimeHours = [];
+  let fullDayThunderHours = 0;
+  let fullDayRainHours = 0;
+  const isWetDay = dailyPoP != null && dailyPoP >= 60;
+
   for (let h = 0; h < hourlyTimes.length; h++) {
-    if (hourlyTimes[h] >= daytimeStart && hourlyTimes[h] <= daytimeEnd) {
+    const t = hourlyTimes[h];
+    if (t < dayStart || t > dayEnd) continue;
+
+    const code = data.hourly.weather_code[h];
+    const precip = data.hourly.precipitation_probability[h] || 0;
+    const cape = data.hourly.cape ? data.hourly.cape[h] : 0;
+
+    if ([94, 95, 96, 99].includes(code) || (cape >= 500 && precip >= 40)) {
+      fullDayThunderHours++;
+    } else if (code >= 51 && (precip >= 30 || isWetDay)) {
+      fullDayRainHours++;
+    } else if (code >= 51 && precip >= 15) {
+      fullDayRainHours += 0.5;
+    }
+
+    if (t >= daytimeStart && t <= daytimeEnd) {
       let hourlyAqi = null;
       let hourlyPm25 = null;
       if (data.aqi && data.aqi.hourly) {
-        const timeStr = hourlyTimes[h];
-        const aqiIdx = data.aqi.hourly.time.indexOf(timeStr);
+        const aqiIdx = data.aqi.hourly.time.indexOf(t);
         if (aqiIdx !== -1) {
           hourlyAqi = data.aqi.hourly.us_aqi[aqiIdx];
           hourlyPm25 = data.aqi.hourly.pm2_5[aqiIdx];
         }
       }
       daytimeHours.push({
-        code: data.hourly.weather_code[h],
-        precip: data.hourly.precipitation_probability[h] || 0,
-        cape: data.hourly.cape ? data.hourly.cape[h] : 0,
+        code,
+        precip,
+        cape,
         aqi: hourlyAqi,
         pm2_5: hourlyPm25,
       });
@@ -115,7 +135,6 @@ function getDailyIcon(data, dayStr, dailyPoP = null) {
 
   // Only count smoky hours if WAQI current confirms poor air (>= 100)
   const waqiGate = (data.aqi?.current?.us_aqi ?? 0) >= 100;
-  const isWetDay = dailyPoP != null && dailyPoP >= 60;
 
   for (const hr of daytimeHours) {
     const { code, precip, cape, aqi, pm2_5 } = hr;
@@ -140,14 +159,14 @@ function getDailyIcon(data, dayStr, dailyPoP = null) {
 
   const total = daytimeHours.length;
 
-  // Determine icon based on proportions
-  if (thunderHours >= 2 || thunderHours / total >= 0.15) {
+  // Determine icon based on daytime proportions + significant overnight/24h rain
+  if (thunderHours >= 2 || thunderHours / total >= 0.15 || fullDayThunderHours >= 2) {
     return '⛈️';
   }
-  if (rainHours / total >= 0.4) {
+  if (rainHours / total >= 0.4 || fullDayRainHours >= 6) {
     return '🌧️';
   }
-  if (rainHours / total >= 0.2) {
+  if (rainHours / total >= 0.2 || fullDayRainHours >= 2 || (isWetDay && fullDayRainHours >= 1)) {
     return '🌦️';
   }
   if (smokyHours >= 2 || smokyHours / total >= 0.15) {
@@ -2033,7 +2052,7 @@ function loadLeaflet() {
 
 let radarMap = null;
 let radarMarker = null;
-let radarAllFrames = []; // array of { time, path, layer, isForecast }
+let radarPastFrames = []; // RainViewer observed past frames: { time, path, layer, isForecast: false }
 let radarTileLayers = []; // active slice of frames for current range
 let radarRangeMode = '2h'; // '1h' | '2h'
 let currentRadarIndex = 0;
@@ -2085,14 +2104,7 @@ function renderRadarTicks() {
     }
   }
 
-  // Find the latest non-forecast frame to label as "Now"
-  let nowIdx = -1;
-  for (let i = total - 1; i >= 0; i--) {
-    if (!radarTileLayers[i].isForecast) {
-      nowIdx = i;
-      break;
-    }
-  }
+  const nowIdx = total - 1;
 
   indices.forEach((frameIdx) => {
     const frame = radarTileLayers[frameIdx];
@@ -2125,7 +2137,7 @@ function applyRadarRange(range) {
     btn.setAttribute('aria-pressed', String(isActive));
   });
 
-  if (!radarAllFrames.length) return;
+  if (!radarPastFrames.length) return;
 
   // Hide any currently visible layers from previous slice
   radarTileLayers.forEach((f) => {
@@ -2135,21 +2147,22 @@ function applyRadarRange(range) {
   });
 
   if (range === '1h') {
-    const cutoff = (radarAllFrames[radarAllFrames.length - 1].time) - 3600;
-    const sliced = radarAllFrames.filter(f => f.time >= cutoff);
-    radarTileLayers = sliced.length >= 2 ? sliced : radarAllFrames.slice(-7);
+    const cutoff = radarPastFrames[radarPastFrames.length - 1].time - 3600;
+    const sliced = radarPastFrames.filter(f => f.time >= cutoff);
+    radarTileLayers = sliced.length >= 2 ? sliced : radarPastFrames.slice(-7);
   } else {
-    radarTileLayers = radarAllFrames.slice();
+    radarTileLayers = radarPastFrames.slice();
   }
 
+  const startIndex = Math.max(0, radarTileLayers.length - 1);
   if (radarScrubber) {
     radarScrubber.min = '0';
-    radarScrubber.max = String(Math.max(0, radarTileLayers.length - 1));
-    radarScrubber.value = String(Math.max(0, radarTileLayers.length - 1));
+    radarScrubber.max = String(startIndex);
+    radarScrubber.value = String(startIndex);
   }
 
   renderRadarTicks();
-  showRadarFrame(radarTileLayers.length - 1);
+  showRadarFrame(startIndex);
 }
 
 function showRadarFrame(index) {
@@ -2277,20 +2290,16 @@ async function initOrUpdateRadar(lat, lon, locationName) {
     if (radarApiData && radarApiData.radar?.past?.length) {
       const host = radarApiData.host || 'https://tilecache.rainviewer.com';
       const past = radarApiData.radar.past.slice(-13).map(f => ({ ...f, isForecast: false }));
-      const nowcast = Array.isArray(radarApiData.radar.nowcast)
-        ? radarApiData.radar.nowcast.map(f => ({ ...f, isForecast: true }))
-        : [];
-      const combined = [...past, ...nowcast];
 
-      const oldTimes = new Set(radarAllFrames.map(f => f.time));
-      const newTimes = new Set(combined.map(f => f.time));
+      const oldTimes = new Set(radarPastFrames.map(f => f.time));
+      const newTimes = new Set(past.map(f => f.time));
       const timestampsDiffer = oldTimes.size !== newTimes.size || [...newTimes].some(t => !oldTimes.has(t));
 
       if (timestampsDiffer) {
-        radarAllFrames.forEach(f => {
+        radarPastFrames.forEach(f => {
           if (radarMap.hasLayer(f.layer)) radarMap.removeLayer(f.layer);
         });
-        radarAllFrames = combined.map(f => {
+        radarPastFrames = past.map(f => {
           const layer = L.tileLayer(`${host}${f.path}/256/{z}/{x}/{y}/2/1_1.png`, {
             pane: 'radarPane',
             opacity: 0,
@@ -2299,7 +2308,7 @@ async function initOrUpdateRadar(lat, lon, locationName) {
             maxZoom: 18,
             maxNativeZoom: 7
           });
-          return { time: f.time, path: f.path, layer, isForecast: f.isForecast };
+          return { time: f.time, path: f.path, layer, isForecast: false };
         });
       }
 

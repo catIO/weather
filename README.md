@@ -60,8 +60,7 @@ Then open http://localhost:3000.
 
 ### 2. High-Accuracy Proxy Mode
 Runs the Netlify serverless function emulator locally. Reads from your local `.env` file to fetch real-time WAQI telemetry.
-```sh
-npx netlify dev
+``\
 ```
 
 ## Project structure
